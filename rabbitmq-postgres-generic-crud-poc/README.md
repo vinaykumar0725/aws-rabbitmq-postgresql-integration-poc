@@ -132,24 +132,39 @@ The consumer retrieves PostgreSQL connection details from `ARMSPgCredentials` us
 ## Repository structure
 
 ```text
-rabbitmq-postgres-generic-crud-poc/
+aws-rabbitmq-postgresql-integration-poc/
+│
 ├── README.md
-├── .gitignore
+├── requirements.txt
+├── pika-layer.zip
+├── pg8000-python313.zip
+│
 ├── docs/
 │   ├── architecture.md
 │   ├── deployment.md
-│   └── testing.md
+│   ├── testing.md
+│   ├── service-connectivity.md
+│   └── aws-infrastructure-and-deployment.md
+│
+├── lambda/
+│   ├── producer/
+│   │   ├── lambda_function.py
+│   │   ├── requirements.txt
+│   │   └── README.md
+│   │
+│   └── consumer/
+│       ├── lambda_function.py
+│       ├── requirements.txt
+│       └── README.md
+│
 ├── examples/
 │   ├── insert.json
 │   ├── update.json
 │   └── delete.json
-└── lambda/
-    ├── producer/
-    │   ├── README.md
-    │   └── lambda_function.py
-    └── consumer/
-        ├── README.md
-        └── lambda_function.py
+│
+└── output/
+    ├── processed_messages.png
+    └── user_details.png
 ```
 
 The two `lambda_function.py` files are intentionally not populated in this documentation package. Copy the exact successfully deployed source from the AWS Lambda console into each matching folder before committing, so the repository does not accidentally contain an outdated or unverified implementation.
