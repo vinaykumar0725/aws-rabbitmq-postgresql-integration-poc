@@ -1,0 +1,11 @@
+{
+  "message_id": "MSG-UPDATE-3001",
+  "message_desc": "UPDATE",
+  "database_name": "arms_ar_op",
+  "schema_name": "public",
+  "table_name": "user_details",
+  "columns": {
+    "user_id": 3001,
+    "user_name": "Vinay Kumar"
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "message_id": "MSG-DELETE-3001",
+  "message_desc": "DELETE",
+  "database_name": "arms_ar_op",
+  "schema_name": "public",
+  "table_name": "user_details",
+  "columns": {
+    "user_id": 3001
+  }
+}

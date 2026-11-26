@@ -1,0 +1,298 @@
+
+import json
+import os
+import boto3
+import base64
+import logging
+import pg8000
+import ssl
+
+logger = logging.getLogger()
+logger.setLevel(logging.INFO)
+
+secrets_client = boto3.client("secretsmanager")
+
+# Fixed target configuration for this POC
+ALLOWED_DATABASE = "arms_ar_op"
+ALLOWED_SCHEMA = "public"
+ALLOWED_TABLE = "user_details"
+
+ALLOWED_COLUMNS = {"user_id", "user_name"}
+ALLOWED_OPERATIONS = {"INSERT", "UPDATE", "DELETE"}
+
+
+def get_database_connection():
+    logger.info("Retrieving PostgreSQL credentials")
+
+    secret_name = "ARMSPgCredentials"
+
+    response = secrets_client.get_secret_value(
+        SecretId=secret_name
+    )
+
+    secret = json.loads(response["SecretString"])
+
+    connection = pg8000.connect(
+        host=secret["pg_host"],
+        port=int(secret["pg_port"]),
+        user=secret["pg_user"],
+        password=secret["pg_password"],
+        database=ALLOWED_DATABASE,
+        ssl_context=ssl.create_default_context(),
+        timeout=15
+    )
+
+    logger.info("PostgreSQL connection established")
+    return connection
+
+
+def decode_message(record):
+    encoded_data = record["data"]
+
+    decoded_data = base64.b64decode(
+        encoded_data,
+        validate=True
+    ).decode("utf-8")
+
+    return json.loads(decoded_data)
+
+
+def validate_message(message):
+    required_fields = {
+        "message_id",
+        "message_desc",
+        "database_name",
+        "schema_name",
+        "table_name",
+        "columns"
+    }
+
+    if not isinstance(message, dict):
+        raise ValueError("Message must be a JSON object")
+
+    if set(message.keys()) != required_fields:
+        raise ValueError("Message must contain exactly the six required fields")
+
+    message_id = message["message_id"]
+    operation = message["message_desc"]
+    database = message["database_name"]
+    schema = message["schema_name"]
+    table = message["table_name"]
+    columns = message["columns"]
+
+    if not isinstance(message_id, str) or not message_id.strip():
+        raise ValueError("Invalid message_id")
+
+    if len(message_id) > 100:
+        raise ValueError("message_id exceeds 100 characters")
+
+    if not isinstance(operation, str):
+        raise ValueError("message_desc must be a string")
+
+    operation = operation.upper()
+
+    if operation not in ALLOWED_OPERATIONS:
+        raise ValueError("Unsupported operation: " + operation)
+
+    if database != ALLOWED_DATABASE:
+        raise ValueError("Unauthorized database")
+
+    if schema != ALLOWED_SCHEMA:
+        raise ValueError("Unauthorized schema")
+
+    if table != ALLOWED_TABLE:
+        raise ValueError("Unauthorized table")
+
+    if not isinstance(columns, dict) or not columns:
+        raise ValueError("columns must be a non-empty JSON object")
+
+    if not set(columns.keys()).issubset(ALLOWED_COLUMNS):
+        raise ValueError("Unsupported column supplied")
+
+    if "user_id" not in columns:
+        raise ValueError("user_id is required")
+
+    user_id = columns["user_id"]
+
+    # bool is a subclass of int in Python, so explicitly reject it.
+    if isinstance(user_id, bool) or not isinstance(user_id, int):
+        raise ValueError("user_id must be an integer")
+
+    if operation in {"INSERT", "UPDATE"}:
+        if "user_name" not in columns:
+            raise ValueError("user_name is required for INSERT and UPDATE")
+
+        if not isinstance(columns["user_name"], str):
+            raise ValueError("user_name must be a string")
+
+    if operation == "DELETE" and set(columns.keys()) != {"user_id"}:
+        raise ValueError("DELETE accepts only user_id")
+
+    return {
+        "message_id": message_id,
+        "operation": operation,
+        "user_id": user_id,
+        "columns": columns
+    }
+
+
+def register_message(cursor, message_id):
+    cursor.execute(
+        """
+        INSERT INTO public.processed_messages (message_id)
+        VALUES (%s)
+        ON CONFLICT (message_id) DO NOTHING
+        RETURNING message_id;
+        """,
+        (message_id,)
+    )
+
+    return cursor.fetchone() is not None
+
+
+def execute_database_operation(cursor, operation, columns):
+    user_id = columns["user_id"]
+
+    if operation == "INSERT":
+        cursor.execute(
+            """
+            INSERT INTO public.user_details
+                (user_id, user_name)
+            VALUES (%s, %s);
+            """,
+            (user_id, columns["user_name"])
+        )
+
+    elif operation == "UPDATE":
+        cursor.execute(
+            """
+            UPDATE public.user_details
+            SET user_name = %s
+            WHERE user_id = %s;
+            """,
+            (columns["user_name"], user_id)
+        )
+
+        if cursor.rowcount == 0:
+            raise ValueError(
+                f"UPDATE failed: user_id {user_id} does not exist"
+            )
+
+    elif operation == "DELETE":
+        cursor.execute(
+            """
+            DELETE FROM public.user_details
+            WHERE user_id = %s;
+            """,
+            (user_id,)
+        )
+
+        if cursor.rowcount == 0:
+            raise ValueError(
+                f"DELETE failed: user_id {user_id} does not exist"
+            )
+
+
+def lambda_handler(event, context):
+    logger.info("RabbitMQ generic database consumer started")
+    logger.info("Incoming event keys: %s", list(event.keys()))
+
+    if event.get("action") == "test_db":
+        connection = get_database_connection()
+        connection.close()
+
+        return {
+            "status": "success",
+            "message": "PostgreSQL connection successful"
+        }
+
+    queue_messages = event.get("rmqMessagesByQueue", {})
+
+    if not queue_messages:
+        logger.error("No RabbitMQ messages found in event")
+        raise ValueError("Missing rmqMessagesByQueue records")
+
+    connection = None
+    cursor = None
+
+    new_count = 0
+    duplicate_count = 0
+
+    try:
+        connection = get_database_connection()
+        cursor = connection.cursor()
+
+        for queue_name, records in queue_messages.items():
+            logger.info("Processing queue: %s", queue_name)
+
+            for record in records:
+                message = decode_message(record)
+                validated = validate_message(message)
+
+                message_id = validated["message_id"]
+                operation = validated["operation"]
+                columns = validated["columns"]
+
+                logger.info(
+                    "Received message_id=%s operation=%s user_id=%s",
+                    message_id,
+                    operation,
+                    validated["user_id"]
+                )
+
+                is_new = register_message(cursor, message_id)
+
+                if not is_new:
+                    duplicate_count += 1
+                    logger.warning(
+                        "Duplicate message skipped: %s",
+                        message_id
+                    )
+                    continue
+
+                execute_database_operation(
+                    cursor,
+                    operation,
+                    columns
+                )
+
+                new_count += 1
+
+                logger.info(
+                    "Operation successful: message_id=%s operation=%s",
+                    message_id,
+                    operation
+                )
+
+        connection.commit()
+
+        logger.info(
+            "Processing completed. New=%s, Duplicates=%s",
+            new_count,
+            duplicate_count
+        )
+
+        return {
+            "status": "success",
+            "new_messages": new_count,
+            "duplicate_messages": duplicate_count
+        }
+
+    except Exception:
+        if connection:
+            connection.rollback()
+
+        logger.exception(
+            "Consumer processing failed. Transaction rolled back."
+        )
+
+        raise
+
+    finally:
+        if cursor:
+            cursor.close()
+
+        if connection:
+            connection.close()
+
+        logger.info("Consumer execution completed")
